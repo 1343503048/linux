@@ -3240,6 +3240,45 @@ static inline void __attach_tasks(struct rq *rq, struct list_head *tasks)
 extern __read_mostly unsigned int sysctl_sched_nr_migrate;
 extern __read_mostly unsigned int sysctl_sched_migration_cost;
 
+/*
+ * Experimental load-balance overhead optimizations, see
+ * sysctl_sched_lb_exp_mask in core.c.  Each bit enables one optimization;
+ * all default off which keeps the code paths identical to vanilla.
+ */
+enum {
+	LBEXP_UBA_RL		= BIT(0),	/* rate-limit newidle blocked-avg update */
+	LBEXP_ONESWEEP		= BIT(1),	/* reuse stats sweep for busiest rq pick */
+	LBEXP_FASTREDO		= BIT(2),	/* reuse stats on LBF_ALL_PINNED redo */
+	LBEXP_NOHZ_CHUNK	= BIT(3),	/* chunk nohz idle-stats walk */
+	LBEXP_THINGATE		= BIT(4),	/* thin pre-gate for newidle sweeps */
+};
+
+enum lb_exp_stats_t {
+	lbexp_ubarl_skip,
+	lbexp_onesweep_hit,
+	lbexp_onesweep_fallback,
+	lbexp_fastredo_saved,
+	lbexp_nohz_chunk_trunc,
+	lbexp_thingate_skip,
+	lbexp_nr_stats,
+};
+
+extern __read_mostly unsigned int sysctl_sched_lb_exp_mask;
+extern __read_mostly unsigned int sysctl_sched_lb_exp_nohz_chunk;
+
+DECLARE_PER_CPU(u64[lbexp_nr_stats], lb_exp_stats);
+
+static __always_inline bool lb_exp_on(unsigned int bit)
+{
+	return READ_ONCE(sysctl_sched_lb_exp_mask) & bit;
+}
+
+/* Counter increments only ever happen inside feature-enabled branches. */
+static inline void lb_exp_stat(enum lb_exp_stats_t id)
+{
+	this_cpu_inc(lb_exp_stats[id]);
+}
+
 extern unsigned int sysctl_sched_base_slice;
 
 extern int sysctl_resched_latency_warn_ms;

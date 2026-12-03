@@ -189,6 +189,19 @@ __read_mostly int sysctl_resched_latency_warn_once = 1;
  */
 __read_mostly unsigned int sysctl_sched_nr_migrate = SCHED_NR_MIGRATE_BREAK;
 
+/*
+ * Experimental load-balance overhead optimizations.
+ *
+ * sysctl_sched_lb_exp_mask enables individual optimizations (one bit each,
+ * default 0: behaviour is bit-identical to the vanilla code).  The knobs are
+ * runtime writable so that a single kernel image can A/B test every
+ * combination through /proc/sys/kernel/sched_lb_exp_mask.
+ */
+__read_mostly unsigned int sysctl_sched_lb_exp_mask;
+__read_mostly unsigned int sysctl_sched_lb_exp_nohz_chunk = 16;
+
+DEFINE_PER_CPU(u64[lbexp_nr_stats], lb_exp_stats);
+
 __read_mostly int scheduler_running;
 
 #ifdef CONFIG_SCHED_CORE
@@ -4862,6 +4875,22 @@ static const struct ctl_table sched_core_sysctls[] = {
 		.extra2		= SYSCTL_FOUR,
 	},
 #endif /* CONFIG_NUMA_BALANCING */
+#ifdef CONFIG_SMP
+	{
+		.procname	= "sched_lb_exp_mask",
+		.data		= &sysctl_sched_lb_exp_mask,
+		.maxlen		= sizeof(unsigned int),
+		.mode		= 0644,
+		.proc_handler	= proc_douintvec,
+	},
+	{
+		.procname	= "sched_lb_exp_nohz_chunk",
+		.data		= &sysctl_sched_lb_exp_nohz_chunk,
+		.maxlen		= sizeof(unsigned int),
+		.mode		= 0644,
+		.proc_handler	= proc_douintvec,
+	},
+#endif /* CONFIG_SMP */
 };
 static int __init sched_core_sysctl_init(void)
 {

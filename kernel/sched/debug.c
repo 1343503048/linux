@@ -703,6 +703,59 @@ static const struct file_operations sched_cgroup_fops = {
 };
 #endif
 
+#ifdef CONFIG_SMP
+static const char * const lb_exp_stat_names[] = {
+	"ubarl_skip",
+	"onesweep_hit",
+	"onesweep_fallback",
+	"fastredo_saved",
+	"nohz_chunk_trunc",
+	"thingate_skip",
+};
+
+static_assert(ARRAY_SIZE(lb_exp_stat_names) == lbexp_nr_stats);
+
+static int lb_exp_stats_show(struct seq_file *m, void *v)
+{
+	int i, cpu;
+	u64 sum;
+
+	for (i = 0; i < lbexp_nr_stats; i++) {
+		sum = 0;
+		for_each_possible_cpu(cpu)
+			sum += per_cpu(lb_exp_stats[i], cpu);
+		seq_printf(m, "%-22s %llu\n", lb_exp_stat_names[i], sum);
+	}
+	return 0;
+}
+
+/* Any write resets all counters; used between validation phases. */
+static ssize_t lb_exp_stats_write(struct file *filp, const char __user *ubuf,
+				  size_t cnt, loff_t *ppos)
+{
+	int i, cpu;
+
+	for (i = 0; i < lbexp_nr_stats; i++)
+		for_each_possible_cpu(cpu)
+			per_cpu(lb_exp_stats[i], cpu) = 0;
+
+	return cnt;
+}
+
+static int lb_exp_stats_open(struct inode *inode, struct file *filp)
+{
+	return single_open(filp, lb_exp_stats_show, NULL);
+}
+
+static const struct file_operations lb_exp_stats_fops = {
+	.open		= lb_exp_stats_open,
+	.read		= seq_read,
+	.write		= lb_exp_stats_write,
+	.llseek		= seq_lseek,
+	.release	= single_release,
+};
+#endif /* CONFIG_SMP */
+
 static __init int sched_init_debug(void)
 {
 	struct dentry __maybe_unused *numa, *llc;
@@ -723,6 +776,9 @@ static __init int sched_init_debug(void)
 	debugfs_create_file("tunable_scaling", 0644, debugfs_sched, NULL, &sched_scaling_fops);
 	debugfs_create_u32("migration_cost_ns", 0644, debugfs_sched, &sysctl_sched_migration_cost);
 	debugfs_create_u32("nr_migrate", 0644, debugfs_sched, &sysctl_sched_nr_migrate);
+#ifdef CONFIG_SMP
+	debugfs_create_file("lb_exp_stats", 0644, debugfs_sched, NULL, &lb_exp_stats_fops);
+#endif
 
 	sched_domains_mutex_lock();
 	update_sched_domain_debugfs();
