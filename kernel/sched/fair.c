@@ -10645,6 +10645,13 @@ struct lb_env {
 	enum fbq_type		fbq_type;
 	enum migration_type	migration_type;
 	struct list_head	tasks;
+
+	/*
+	 * LBEXP_ONESWEEP: busiest-rq candidate cached by the stats sweep
+	 * (sg_lb_stats::hint_*), copied here for sched_balance_find_src_rq().
+	 */
+	int			hint_cpu;
+	unsigned int		hint_nr;
 };
 
 /*
@@ -11682,6 +11689,15 @@ struct sg_lb_stats {
 #ifdef CONFIG_SCHED_CACHE
 	unsigned int nr_pref_dst_llc;
 #endif
+	/*
+	 * LBEXP_ONESWEEP: argmax of cfs.h_nr_runnable seen during the
+	 * stats sweep of this group (recorded only while the feature is
+	 * enabled).  Copied into the busiest group's stats by
+	 * update_sd_pick_busiest() and re-validated by
+	 * sched_balance_find_src_rq() before use.
+	 */
+	int hint_cpu;
+	unsigned int hint_nr;
 };
 
 /*
@@ -12244,11 +12260,22 @@ static inline void update_sg_lb_stats(struct lb_env *env,
 	for_each_cpu_and(i, sched_group_span(group), env->cpus) {
 		struct rq *rq = cpu_rq(i);
 		unsigned long load = cpu_load(rq);
+		unsigned int nr_h = rq->cfs.h_nr_runnable;
 
 		sgs->group_load += load;
 		sgs->group_util += cpu_util_cfs(i);
 		sgs->group_runnable += cpu_runnable(rq);
-		sgs->sum_h_nr_running += rq->cfs.h_nr_runnable;
+		sgs->sum_h_nr_running += nr_h;
+
+		/*
+		 * LBEXP_ONESWEEP: track the argmax of cfs.h_nr_runnable
+		 * (the migrate_task selection key) while sweeping; no
+		 * extra per-CPU reads, values are already cached above.
+		 */
+		if (lb_exp_on(LBEXP_ONESWEEP) && nr_h > sgs->hint_nr) {
+			sgs->hint_nr = nr_h;
+			sgs->hint_cpu = i;
+		}
 
 		nr_running = rq->nr_running;
 		sgs->sum_nr_running += nr_running;
@@ -13232,24 +13259,22 @@ static inline void calculate_imbalance(struct lb_env *env, struct sd_lb_stats *s
  *
  * Return:	- The busiest group if imbalance exists.
  */
-static struct sched_group *sched_balance_find_src_group(struct lb_env *env)
+static struct sched_group *sched_balance_find_src_group(struct lb_env *env,
+							struct sd_lb_stats *sds)
 {
 	struct sg_lb_stats *local, *busiest;
-	struct sd_lb_stats sds;
-
-	init_sd_lb_stats(&sds);
 
 	/*
 	 * Compute the various statistics relevant for load balancing at
 	 * this level.
 	 */
-	update_sd_lb_stats(env, &sds);
+	update_sd_lb_stats(env, sds);
 
 	/* There is no busy sibling group to pull tasks from */
-	if (!sds.busiest)
+	if (!sds->busiest)
 		goto out_balanced;
 
-	busiest = &sds.busiest_stat;
+	busiest = &sds->busiest_stat;
 
 	/* Misfit tasks should be dealt with regardless of the avg load */
 	if (busiest->group_type == group_misfit_task)
@@ -13271,7 +13296,7 @@ static struct sched_group *sched_balance_find_src_group(struct lb_env *env)
 	if (busiest->group_type == group_imbalanced)
 		goto force_balance;
 
-	local = &sds.local_stat;
+	local = &sds->local_stat;
 	/*
 	 * If the local group is busier than the selected busiest group
 	 * don't try and pull any tasks.
@@ -13292,14 +13317,14 @@ static struct sched_group *sched_balance_find_src_group(struct lb_env *env)
 			goto out_balanced;
 
 		/* XXX broken for overlapping NUMA groups */
-		sds.avg_load = (sds.total_load * SCHED_CAPACITY_SCALE) /
-				sds.total_capacity;
+		sds->avg_load = (sds->total_load * SCHED_CAPACITY_SCALE) /
+				sds->total_capacity;
 
 		/*
 		 * Don't pull any tasks if this group is already above the
 		 * domain average load.
 		 */
-		if (local->avg_load >= sds.avg_load)
+		if (local->avg_load >= sds->avg_load)
 			goto out_balanced;
 
 		/*
@@ -13315,9 +13340,9 @@ static struct sched_group *sched_balance_find_src_group(struct lb_env *env)
 	 * Try to move all excess tasks to a sibling domain of the busiest
 	 * group's child domain.
 	 */
-	if (sds.prefer_sibling && local->group_type == group_has_spare &&
+	if (sds->prefer_sibling && local->group_type == group_has_spare &&
 	    (busiest->group_type == group_llc_balance ||
-	    sibling_imbalance(env, &sds, busiest, local) > 1))
+	    sibling_imbalance(env, sds, busiest, local) > 1))
 		goto force_balance;
 
 	if (busiest->group_type != group_overloaded) {
@@ -13331,7 +13356,7 @@ static struct sched_group *sched_balance_find_src_group(struct lb_env *env)
 		}
 
 		if (busiest->group_type == group_smt_balance &&
-		    smt_vs_nonsmt_groups(sds.local, sds.busiest)) {
+		    smt_vs_nonsmt_groups(sds->local, sds->busiest)) {
 			/* Let non SMT CPU pull from SMT CPU sharing with sibling */
 			goto force_balance;
 		}
@@ -13360,8 +13385,8 @@ static struct sched_group *sched_balance_find_src_group(struct lb_env *env)
 
 force_balance:
 	/* Looks like there is an imbalance. Compute it */
-	calculate_imbalance(env, &sds);
-	return env->imbalance ? sds.busiest : NULL;
+	calculate_imbalance(env, sds);
+	return env->imbalance ? sds->busiest : NULL;
 
 out_balanced:
 	env->imbalance = 0;
@@ -13371,6 +13396,60 @@ out_balanced:
 /*
  * sched_balance_find_src_rq - find the busiest runqueue among the CPUs in the group.
  */
+/*
+ * LBEXP_ONESWEEP: validate the busiest-rq candidate cached during the
+ * update_sg_lb_stats() sweep against the same predicates that
+ * sched_balance_find_src_rq() applies while scanning, so that returning
+ * the cached rq is equivalent to what the scan would have selected.
+ *
+ * The hint is the argmax of cfs.h_nr_runnable over the group recorded in
+ * sweep order (same iteration order as the scan below, same strict-<>
+ * tie behaviour).  It is only consulted for migrate_task, the dominant
+ * idle-balance migration type; every other type falls back to the scan.
+ *
+ * Note the hint value was read during the stats sweep, i.e. microseconds
+ * before the scan would have re-read it; load balancing is an eventually
+ * consistent process (the group choice and imbalance are sweep-time
+ * values already), so this adds no new class of staleness.
+ */
+static struct rq *lb_exp_validate_hint(struct lb_env *env)
+{
+	struct sched_domain *sd = env->sd;
+	struct rq *rq;
+	unsigned int nr;
+
+	if (env->migration_type != migrate_task)
+		return NULL;
+
+	/* Still a valid candidate after env->cpus shrank on redos? */
+	if (!cpumask_test_cpu(env->hint_cpu, env->cpus))
+		return NULL;
+
+	rq = cpu_rq(env->hint_cpu);
+
+	nr = rq->cfs.h_nr_runnable;
+	if (!nr)
+		return NULL;
+
+	if (fbq_classify_rq(rq) > env->fbq_type)
+		return NULL;
+
+	/*
+	 * Replicate the nr_running == 1 skips.  The ASYM_CPUCAPACITY skip
+	 * has cluster/SMT exceptions we do not re-evaluate here; fail
+	 * conservatively instead.
+	 */
+	if (nr == 1) {
+		if (sd->flags & SD_ASYM_CPUCAPACITY)
+			return NULL;
+
+		if (sched_asym(sd, env->hint_cpu, env->dst_cpu))
+			return NULL;
+	}
+
+	return rq;
+}
+
 static struct rq *sched_balance_find_src_rq(struct lb_env *env,
 				     struct sched_group *group)
 {
@@ -13381,6 +13460,15 @@ static struct rq *sched_balance_find_src_rq(struct lb_env *env,
 	unsigned int busiest_nr = 0;
 	int __maybe_unused dst_llc;
 	int i;
+
+	if (lb_exp_on(LBEXP_ONESWEEP) && env->hint_nr) {
+		rq = lb_exp_validate_hint(env);
+		if (rq) {
+			lb_exp_stat(lbexp_onesweep_hit);
+			return rq;
+		}
+		lb_exp_stat(lbexp_onesweep_fallback);
+	}
 
 	for_each_cpu_and(i, sched_group_span(group), env->cpus) {
 		unsigned long capacity, load, util;
@@ -13701,6 +13789,75 @@ static int should_we_balance(struct lb_env *env)
 	return group_balance_cpu(sg) == env->dst_cpu;
 }
 
+/*
+ * LBEXP_THINGATE: cheap pre-gate for NEWLY_IDLE balancing.
+ *
+ * A CFS pull requires either a queued task on some source rq
+ * (rq->nr_running > 1) or one of the active-balance escape hatches:
+ * asym packing/capacity, SMT spreading, cache/LLC preference, the
+ * reduced-capacity misfit path, or accumulated balance failures.  When
+ * none of those can apply, reading one cheap field per CPU proves the
+ * full per-CPU stats sweep of update_sg_lb_stats() cannot find
+ * anything pullable, so the whole sched_balance_rq() pass is skipped.
+ */
+static bool lb_exp_thin_gate_eligible(struct lb_env *env)
+{
+	struct sched_domain *sd = env->sd;
+
+	if (env->idle != CPU_NEWLY_IDLE)
+		return false;
+
+	/* ASYM packing/capacity actively pull single running tasks */
+	if (sd->flags & (SD_ASYM_PACKING | SD_ASYM_CPUCAPACITY))
+		return false;
+
+	/* smt_balance() spreads single running tasks over idle siblings */
+	if (sd->flags & SD_SHARE_CPUCAPACITY)
+		return false;
+
+	if (sched_smt_active())
+		return false;
+
+#ifdef CONFIG_SCHED_CACHE
+	if (sched_cache_enabled())
+		return false;
+#endif
+
+	/* imbalanced_active_balance() path */
+	if (sd->nr_balance_failed)
+		return false;
+
+	return true;
+}
+
+static bool lb_exp_thin_gate_has_candidate(struct lb_env *env)
+{
+	struct sched_domain *sd = env->sd;
+	int cpu;
+
+	for_each_cpu_and(cpu, sched_domain_span(sd), env->cpus) {
+		struct rq *rq = cpu_rq(cpu);
+		unsigned int nr = rq->nr_running;
+
+		if (cpu == env->dst_cpu)
+			continue;
+
+		/* Queued tasks: the common pullable case */
+		if (nr > 1)
+			return true;
+
+		/*
+		 * Single CFS task on a reduced-capacity CPU: the
+		 * misfit/active-balance escape hatch.
+		 */
+		if (nr == 1 && rq->cfs.h_nr_runnable == 1 &&
+		    check_cpu_capacity(rq, sd))
+			return true;
+	}
+
+	return false;
+}
+
 static void update_lb_imbalance_stat(struct lb_env *env, struct sched_domain *sd,
 				     enum cpu_idle_type idle)
 {
@@ -13766,6 +13923,14 @@ static int sched_balance_rq(int this_cpu, struct rq *this_rq,
 		.tasks		= LIST_HEAD_INIT(env.tasks),
 	};
 	bool need_unlock = false;
+	/*
+	 * Domain stats owned by this pass; kept across LBF_ALL_PINNED
+	 * redos so that LBEXP_FASTREDO can reuse them instead of
+	 * re-running the full per-CPU stats sweep.  Initialized by the
+	 * full re-selection branch at redo: below.
+	 */
+	struct sd_lb_stats sds;
+	bool sds_valid = false;
 
 	cpumask_and(cpus, sched_domain_span(sd), cpu_preferred_mask);
 
@@ -13777,6 +13942,13 @@ redo:
 		goto out_balanced;
 	}
 
+	if (lb_exp_on(LBEXP_THINGATE) &&
+	    lb_exp_thin_gate_eligible(&env) &&
+	    !lb_exp_thin_gate_has_candidate(&env)) {
+		lb_exp_stat(lbexp_thingate_skip);
+		goto out_balanced;
+	}
+
 	if (!need_unlock && (sd->flags & SD_SERIALIZE)) {
 		int zero = 0;
 		if (!atomic_try_cmpxchg_acquire(&sched_balance_running, &zero, 1))
@@ -13785,16 +13957,48 @@ redo:
 		need_unlock = true;
 	}
 
-	group = sched_balance_find_src_group(&env);
-	if (!group) {
-		schedstat_inc(sd->lb_nobusyg[idle]);
-		goto out_balanced;
-	}
+	/*
+	 * LBEXP_FASTREDO: the domain stats were gathered without the rq
+	 * lock at the beginning of this pass, so a full redo re-reads the
+	 * same snapshot-quality data.  Re-selecting the busiest rq is
+	 * enough: sched_balance_find_src_rq() itself re-reads the live
+	 * per-rq fields.  Only the group choice is reused; fall back to a
+	 * full redo once the cached busiest group has no candidate CPUs
+	 * left in env->cpus.
+	 */
+	busiest = NULL;
+	if (sds_valid && lb_exp_on(LBEXP_FASTREDO) &&
+	    cpumask_intersects(sched_group_span(sds.busiest), env.cpus))
+		busiest = sched_balance_find_src_rq(&env, sds.busiest);
 
-	busiest = sched_balance_find_src_rq(&env, group);
-	if (!busiest) {
-		schedstat_inc(sd->lb_nobusyq[idle]);
-		goto out_balanced;
+	if (busiest) {
+		lb_exp_stat(lbexp_fastredo_saved);
+	} else {
+		/*
+		 * Full re-selection: update_sd_lb_stats() accumulates into
+		 * sds and update_sd_pick_busiest() compares against the
+		 * initial busiest_stat baseline, so a redo must start from
+		 * a pristine sds.
+		 */
+		init_sd_lb_stats(&sds);
+		sds_valid = false;
+
+		group = sched_balance_find_src_group(&env, &sds);
+		if (!group) {
+			schedstat_inc(sd->lb_nobusyg[idle]);
+			goto out_balanced;
+		}
+		sds_valid = true;
+
+		/* LBEXP_ONESWEEP: cache the busiest-rq candidate from the sweep */
+		env.hint_cpu = sds.busiest_stat.hint_cpu;
+		env.hint_nr = sds.busiest_stat.hint_nr;
+
+		busiest = sched_balance_find_src_rq(&env, group);
+		if (!busiest) {
+			schedstat_inc(sd->lb_nobusyq[idle]);
+			goto out_balanced;
+		}
 	}
 
 	WARN_ON_ONCE(busiest == env.dst_rq);
@@ -14687,6 +14891,20 @@ static void _nohz_idle_balance(struct rq *this_rq, unsigned int flags)
 	int this_cpu = this_rq->cpu;
 	int balance_cpu;
 	struct rq *rq;
+	/*
+	 * LBEXP_NOHZ_CHUNK: bound the per-invocation work of the stats-only
+	 * walk.  Only CPUs on which this loop actually does work (updates
+	 * the blocked load decay or hits the next_balance deadline)
+	 * consume chunk budget, so re-running the walk always makes
+	 * forward progress past the CPUs that were just serviced.
+	 * sched_lb_exp_nohz_chunk == 0 disables the chunking.
+	 */
+	unsigned int chunk_sz = READ_ONCE(sysctl_sched_lb_exp_nohz_chunk);
+	bool chunk = chunk_sz > 0 &&
+		     (flags & NOHZ_STATS_KICK) && !(flags & NOHZ_BALANCE_KICK) &&
+		     lb_exp_on(LBEXP_NOHZ_CHUNK);
+	unsigned int work = 0;
+	bool work_left = false;
 
 	WARN_ON_ONCE((flags & NOHZ_KICK_MASK) == NOHZ_BALANCE_KICK);
 
@@ -14716,6 +14934,8 @@ static void _nohz_idle_balance(struct rq *this_rq, unsigned int flags)
 	 * chance for other idle cpu to pull load.
 	 */
 	for_each_cpu_wrap(balance_cpu,  nohz.idle_cpus_mask, this_cpu+1) {
+		bool did_work = false;
+
 		if (!idle_cpu(balance_cpu))
 			continue;
 
@@ -14734,8 +14954,17 @@ static void _nohz_idle_balance(struct rq *this_rq, unsigned int flags)
 
 		rq = cpu_rq(balance_cpu);
 
-		if (flags & NOHZ_STATS_KICK)
+		if (flags & NOHZ_STATS_KICK) {
+			/*
+			 * did_work mirrors the gating inside
+			 * update_nohz_stats(): has_blocked_load set and
+			 * the last update older than a jiffy.
+			 */
+			if (rq->has_blocked_load &&
+			    time_after(jiffies, READ_ONCE(rq->last_blocked_load_update_tick)))
+				did_work = true;
 			has_blocked_load |= update_nohz_stats(rq);
+		}
 
 		/*
 		 * If time for next balance is due,
@@ -14744,6 +14973,7 @@ static void _nohz_idle_balance(struct rq *this_rq, unsigned int flags)
 		if (time_after_eq(jiffies, rq->next_balance)) {
 			struct rq_flags rf;
 
+			did_work = true;
 			rq_lock_irqsave(rq, &rf);
 			update_rq_clock(rq);
 			rq_unlock_irqrestore(rq, &rf);
@@ -14755,6 +14985,11 @@ static void _nohz_idle_balance(struct rq *this_rq, unsigned int flags)
 		if (time_after(next_balance, rq->next_balance)) {
 			next_balance = rq->next_balance;
 			update_next_balance = 1;
+		}
+
+		if (did_work && chunk && ++work >= chunk_sz) {
+			work_left = true;
+			break;
 		}
 	}
 
@@ -14774,6 +15009,29 @@ abort:
 	/* There is still blocked load, enable periodic update */
 	if (has_blocked_load)
 		WRITE_ONCE(nohz.has_blocked_load, 1);
+
+	/*
+	 * LBEXP_NOHZ_CHUNK: CPUs after the truncation point were not
+	 * visited and may still carry blocked load.  Keep the periodic
+	 * stats cadence armed and hand the rest of the walk to the next
+	 * idle CPU through the regular kick machinery.
+	 */
+	if (work_left) {
+		lb_exp_stat(lbexp_nohz_chunk_trunc);
+		WRITE_ONCE(nohz.has_blocked_load, 1);
+		if (!need_resched()) {
+			/*
+			 * find_new_ilb() uses per-CPU scratch masks and
+			 * asserts IRQs disabled; softirq actions run with
+			 * IRQs enabled.
+			 */
+			unsigned long flags;
+
+			local_irq_save(flags);
+			kick_ilb(NOHZ_STATS_KICK);
+			local_irq_restore(flags);
+		}
+	}
 }
 
 /*
@@ -14919,9 +15177,20 @@ static int sched_balance_newidle(struct rq *this_rq, struct rq_flags *rf)
 	 * Include sched_balance_update_blocked_averages() in the cost
 	 * calculation because it can be quite costly -- this ensures we skip
 	 * it when avg_idle gets to be very low.
+	 *
+	 * LBEXP_UBA_RL: PELT decay is timestamp driven, so re-running the
+	 * hierarchy update multiple times within the same jiffy only
+	 * refreshes the very same values.  Rate limit it to once per jiffy,
+	 * mirroring update_nohz_stats().  The (newidle) load-balance
+	 * decisions then see at most one jiffy stale PELT numbers, which
+	 * the periodic softirq refreshes anyway.
 	 */
 	t0 = sched_clock_cpu(this_cpu);
-	__sched_balance_update_blocked_averages(this_rq);
+	if (!lb_exp_on(LBEXP_UBA_RL) ||
+	    time_after(jiffies, READ_ONCE(this_rq->last_blocked_load_update_tick)))
+		__sched_balance_update_blocked_averages(this_rq);
+	else
+		lb_exp_stat(lbexp_ubarl_skip);
 
 	rq_modified_begin(this_rq, &fair_sched_class);
 	raw_spin_rq_unlock(this_rq);
